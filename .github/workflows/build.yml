@@ -1,0 +1,139 @@
+name: VidCore Windows x64 CI and portable release
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    env:
+      VCPKG_TAG: '2025.12.12'
+      VCPKG_COMMIT: '84bab45d415d22042bd0b9081aea57f362da3f35'
+      VCPKG_BINARY_SOURCES: clear
+    steps:
+      - name: Detect repository object format
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_SHA.Length -eq 64) { "GIT_DEFAULT_HASH=sha256" >> $env:GITHUB_ENV }
+          elseif ($env:GITHUB_SHA.Length -eq 40) { "GIT_DEFAULT_HASH=sha1" >> $env:GITHUB_ENV }
+          else { throw 'Unknown Git object format' }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify source revision
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:GITHUB_SHA) { throw 'Ref changed: start a fresh workflow run' }
+      - name: Prepare pinned vcpkg for FFmpeg
+        shell: pwsh
+        run: |
+          $env:GIT_DEFAULT_HASH = 'sha1'
+          $root = Join-Path $env:RUNNER_TEMP 'vidcore-vcpkg'
+          git clone --depth 1 --branch $env:VCPKG_TAG https://github.com/microsoft/vcpkg.git $root
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg clone failed' }
+          $actual = git -C $root rev-parse HEAD
+          if ($actual -ne $env:VCPKG_COMMIT) { throw 'Unexpected vcpkg revision' }
+          & "$root\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          "VIDCORE_VCPKG=$root" >> $env:GITHUB_ENV
+      - name: Build dynamic LGPL FFmpeg dependencies
+        shell: pwsh
+        run: |
+          $env:GIT_DEFAULT_HASH = 'sha1'
+          & "$env:VIDCORE_VCPKG\vcpkg.exe" install --triplet x64-windows-release "--x-manifest-root=$pwd" "--x-install-root=$pwd\deps"
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency build failed' }
+      - name: Configure Windows x64
+        shell: pwsh
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DVIDCORE_FFMPEG=ON "-DFFMPEG_ROOT=$pwd/deps/x64-windows-release"
+      - name: Build Release
+        run: cmake --build build --config Release --parallel 2
+      - name: Test core and real MP4 pipeline
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Diagnostics and benchmark
+        shell: pwsh
+        run: |
+          $report = & .\build\Release\VidCore-CLI.exe hardware
+          if ($LASTEXITCODE -ne 0) { throw 'Hardware report failed' }
+          $report | Write-Output
+          if (($report -join " ") -notmatch 'LGPL') { throw 'Expected LGPL FFmpeg configuration' }
+          & .\build\Release\VidCore-Benchmark.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Benchmark failed' }
+      - name: Package runtime and SDK
+        shell: pwsh
+        run: |
+          cmake --install build --config Release --prefix package
+          if ($LASTEXITCODE -ne 0) { throw 'Install failed' }
+          if (!(Test-Path package\VidCore.dll) -or !(Test-Path package\VidCore-CLI.exe)) { throw 'Missing release files' }
+          if (!(Get-ChildItem package -Filter 'avcodec*.dll')) { throw 'Missing FFmpeg runtime' }
+          # The engine uses /MT; the dependency DLLs may use the MSVC dynamic CRT.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          $redists = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory | Sort-Object { [version]$_.Name } -Descending
+          $crt = $redists | ForEach-Object { Join-Path $_.FullName 'x64\Microsoft.VC143.CRT' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$crt) { throw 'App-local MSVC redistribution files not found' }
+          Copy-Item "$crt\*.dll" package
+          New-Item -ItemType Directory package\licenses -Force | Out-Null
+          Get-ChildItem deps\x64-windows-release\share -Directory | ForEach-Object {
+            $license = Join-Path $_.FullName 'copyright'
+            if (Test-Path $license) { Copy-Item $license "package\licenses\$($_.Name)-copyright.txt" }
+          }
+          if (!(Test-Path package\licenses\ffmpeg-copyright.txt)) { throw 'FFmpeg license missing' }
+          # Test the installed executable with bundled DLLs.
+          & .\package\VidCore-CLI.exe hardware
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged runtime could not load' }
+          Compress-Archive -Path package\* -DestinationPath VidCore-0.1.0-Windows-x64.zip -Force
+          (Get-FileHash VidCore-0.1.0-Windows-x64.zip -Algorithm SHA256).Hash.ToLower() | Out-File VidCore-0.1.0-Windows-x64.zip.sha256 -Encoding ascii
+      - name: Collect corresponding third-party build sources and recipes
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory third-party-source -Force | Out-Null
+          Get-ChildItem "$env:VIDCORE_VCPKG\buildtrees" -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'src') } | ForEach-Object {
+            $target = Join-Path 'third-party-source' $_.Name
+            New-Item -ItemType Directory $target -Force | Out-Null
+            Copy-Item (Join-Path $_.FullName 'src') $target -Recurse -Force
+            $port = Join-Path "$env:VIDCORE_VCPKG\ports" $_.Name
+            if (Test-Path $port) { Copy-Item $port (Join-Path $target 'recipe') -Recurse -Force }
+          }
+          if (!(Test-Path third-party-source\ffmpeg\src)) { throw 'FFmpeg corresponding source missing' }
+          Copy-Item vcpkg.json third-party-source
+          Copy-Item package\licenses third-party-source -Recurse
+          tar -czf VidCore-0.1.0-ThirdParty-Source.tar.gz -C third-party-source .
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VidCore-0.1.0-Windows-x64
+          path: |
+            VidCore-0.1.0-Windows-x64.zip
+            VidCore-0.1.0-Windows-x64.zip.sha256
+            VidCore-0.1.0-ThirdParty-Source.tar.gz
+          if-no-files-found: error
+  release:
+    if: github.ref == 'refs/tags/v0.1.0'
+    needs: windows-x64
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: VidCore-0.1.0-Windows-x64
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view v0.1.0 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create v0.1.0 --verify-tag --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
+          }
+          gh release upload v0.1.0 VidCore-0.1.0-Windows-x64.zip VidCore-0.1.0-Windows-x64.zip.sha256 VidCore-0.1.0-ThirdParty-Source.tar.gz --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Release upload failed' }
