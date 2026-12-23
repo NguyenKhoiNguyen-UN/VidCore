@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "id": "vidcore",
+  "name": "VidCore",
+  "version": "0.1.0",
+  "abi": 1,
+  "platform": "windows",
+  "arch": "x86_64",
+  "library": "VidCore.dll",
+  "entrypoint": "vc_get_api",
+  "sdk": "include/vidcore/vidcore.h",
+  "cli": "VidCore-CLI.exe",
+  "benchmark": "VidCore-Benchmark.exe",
+  "minimum_os": "Windows 10",
+  "requires_vidui": false,
+  "source_build": {
+    "generator": "Visual Studio 17 2022",
+    "cmake_minimum": "3.21",
+    "language": "C++20",
+    "vcpkg_baseline": "84bab45d415d22042bd0b9081aea57f362da3f35",
+    "configuration": "Release"
+  },
+  "runtime": {
+    "external_installers": [],
+    "system_components": ["D3D11", "DXGI", "D3DCompiler", "WASAPI", "Media Foundation (optional encoder)"],
+    "packaged_dependencies": ["FFmpeg dynamic libraries", "OpenH264", "app-local MSVC CRT if required"]
+  },
+  "implemented": ["C ABI", "timeline snapshots", "interval index", "keyframes", "frame pool", "latest-wins preview", "CPU compositing", "runtime AVX2 mixing", "thumbnail", "waveform", "FFmpeg backend", "D3D11 compositor", "WASAPI ring playback", "MP4 export"],
+  "validation": {"portable_core": "tested", "native_windows": "pending GitHub Actions and device tests"},
+  "not_implemented": ["zero-copy GPU interop", "outside-process texture sharing", "HDR color management", "full effect graph optimizer", "proxy generation", "VidUI integration", "automatic framework setup"]
+}
